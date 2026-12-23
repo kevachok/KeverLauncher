@@ -42,7 +42,7 @@ def get_app_icon():
 
 DEFAULT_BG = BG_DIR / "default.png"
 
-LAUNCHER_VERSION = "1.0.1"
+LAUNCHER_VERSION = "1.0.2"
 
 GITHUB_REPO = "kevachok/KeverLauncher"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -860,7 +860,7 @@ class UpdateChecker(QThread):
 
             def version_parts(value):
                 # Поддерживает теги вида 1.2.3 и v1.2.3.
-                numbers = re.findall(r"\\d+", value)
+                numbers = re.findall(r"\d+", value)
                 return tuple(int(part) for part in numbers) if numbers else ()
 
             current = version_parts(LAUNCHER_VERSION)
@@ -978,9 +978,9 @@ class MainWindow(QWidget):
         answer = QMessageBox.question(
             self,
             "Доступно обновление",
-            f"Доступна новая версия KeverLauncher: {version}\\n"
-            f"Установлена версия: {LAUNCHER_VERSION}\\n\\n"
-            "Открыть страницу загрузки обновления?",
+            f"Доступна новая версия KeverLauncher: {version}\n"
+            f"Установлена версия: {LAUNCHER_VERSION}\n\n"
+            "Открыть страницу загрузки обновления?\n\nНажмите «Нет», чтобы продолжить работу с текущей версией.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
             )
