@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QStackedLayout, QLabel, QDialog, QComboBox, QMessageBox,
     QLineEdit, QListWidget, QListWidgetItem, QFileDialog, QSlider, QProgressBar
 )
-from PyQt6.QtGui import QIcon, QFont, QFontDatabase, QPixmap, QPainter, QColor
+from PyQt6.QtGui import QIcon, QFont, QFontDatabase, QPixmap, QPainter, QColor, QPalette
 from PyQt6.QtCore import pyqtSignal, Qt, QThread
 
 from pypresence import Presence
@@ -42,7 +42,7 @@ def get_app_icon():
 
 DEFAULT_BG = BG_DIR / "default.png"
 
-LAUNCHER_VERSION = "1.0.0"
+LAUNCHER_VERSION = "1.0.1"
 
 GITHUB_REPO = "kevachok/KeverLauncher"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -323,6 +323,12 @@ def build_global_stylesheet(theme_name: str) -> str:
             background-color: {t['accent_color']};
             color: #ffffff;
         }}
+        QMessageBox, QInputDialog {{
+            background-color: {t['content_bg']};
+            color: {t['text_color']};
+        }}
+        QMessageBox QLabel {{ color: {t['text_color']}; background: transparent; }}
+        QToolTip {{ background-color: {t['button_bg']}; color: {t['title_color']}; border: 1px solid {t['button_border']}; }}
     """
 
 
@@ -992,10 +998,13 @@ class MainWindow(QWidget):
         self.settings["theme"] = theme_name
         t = THEMES.get(theme_name, THEMES["Dark"])
 
+        # Always rebuild local styles from their ORIGINAL stylesheet.
+        # Replacing colors in the already-modified stylesheet caused the bug:
+        # Light -> Dark could not restore colors that had been overwritten.
         color_map = {
             "#2a2f3a": t["input_bg"],
             "#3a3f4b": t["button_border"],
-            "#3a3f4b": t["button_hover"],
+            "#4b5263": t["button_hover"],
             "#4a9eff": t["accent_color"],
             "#5aafff": t["accent_hover"],
             "#abb2bf": t["text_color"],
@@ -1004,14 +1013,34 @@ class MainWindow(QWidget):
             "#1e2228": t["sidebar_bg"],
         }
 
-        # Update existing widget-level stylesheets too: Qt gives these priority
-        # over the stylesheet installed on the main window.
         for widget in [self, *self.findChildren(QWidget)]:
-            local_style = widget.styleSheet()
-            if local_style:
-                for old_color, new_color in color_map.items():
-                    local_style = local_style.replace(old_color, new_color)
-                widget.setStyleSheet(local_style)
+            if not widget.property("_kever_original_stylesheet_saved"):
+                widget.setProperty("_kever_original_stylesheet", widget.styleSheet())
+                widget.setProperty("_kever_original_stylesheet_saved", True)
+            original_style = widget.property("_kever_original_stylesheet") or ""
+            themed_style = original_style
+            for old_color, new_color in color_map.items():
+                themed_style = themed_style.replace(old_color, new_color)
+            if widget.styleSheet() != themed_style:
+                widget.setStyleSheet(themed_style)
+
+        # Explicit application palette also themes native QMessageBox text,
+        # buttons and input controls (Windows may otherwise keep black text).
+        app = QApplication.instance()
+        if app is not None:
+            palette = app.palette()
+            palette.setColor(QPalette.ColorRole.Window, QColor(t["content_bg"]))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(t["text_color"]))
+            palette.setColor(QPalette.ColorRole.Base, QColor(t["input_bg"]))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor(t["button_bg"]))
+            palette.setColor(QPalette.ColorRole.Text, QColor(t["title_color"]))
+            palette.setColor(QPalette.ColorRole.Button, QColor(t["button_bg"]))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor(t["title_color"]))
+            palette.setColor(QPalette.ColorRole.Highlight, QColor(t["accent_color"]))
+            palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+            palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(t["button_bg"]))
+            palette.setColor(QPalette.ColorRole.ToolTipText, QColor(t["title_color"]))
+            app.setPalette(palette)
 
         self.setStyleSheet(build_global_stylesheet(theme_name))
 
@@ -1435,7 +1464,7 @@ class MainWindow(QWidget):
 
 
 def get_versions():
-    fallback = ["1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.19.4"]
+    fallback = ["26.4.1", "26.4", "26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.9", "1.21.8", "1.21.7", "1.21.6", "1.21.5", "1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.19.4"]
     try:
         versions_data = minecraft_launcher_lib.utils.get_available_versions()
         release_versions = [v['id'] for v in versions_data if v.get('type') == 'release'][:10]
@@ -1476,3 +1505,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
