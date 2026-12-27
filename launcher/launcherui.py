@@ -1,31 +1,59 @@
 import sys
+import os
 import re
 import time
 import json
 import subprocess
+import shutil
 import webbrowser
 import uuid as uuid_mod
 import traceback
+import ast
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QPushButton, QVBoxLayout, QHBoxLayout,
     QStackedWidget, QStackedLayout, QLabel, QDialog, QComboBox, QMessageBox,
-    QLineEdit, QListWidget, QListWidgetItem, QFileDialog, QSlider, QProgressBar
+    QLineEdit, QListWidget, QListWidgetItem, QFileDialog, QSlider, QProgressBar, QAbstractItemView
 )
 from PyQt6.QtGui import QIcon, QFont, QFontDatabase, QPixmap, QPainter, QColor, QPalette
-from PyQt6.QtCore import pyqtSignal, Qt, QThread
+from PyQt6.QtCore import pyqtSignal, Qt, QThread, QTimer
 
 from pypresence import Presence
 import minecraft_launcher_lib
 
+
 BASE_DIR = Path(__file__).resolve().parent
-RES_DIR = BASE_DIR / "resources"
-if not RES_DIR.is_dir() and (BASE_DIR / "rescources").is_dir():
-    RES_DIR = BASE_DIR / "rescources"
-BG_DIR = BASE_DIR / "backgrounds"
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR)).resolve()
+
+
+def _first_asset_dir(candidates, markers=()):
+    for candidate in candidates:
+        try:
+            candidate = Path(candidate)
+            if candidate.is_dir() and (not markers or any((candidate / marker).is_file() for marker in markers)):
+                return candidate.resolve()
+        except (OSError, RuntimeError, TypeError):
+            continue
+    return Path(candidates[0]).resolve()
+
+
+RES_DIR = _first_asset_dir((
+    BASE_DIR / "resourcces", BASE_DIR / "resources", BASE_DIR / "rescources",
+    BUNDLE_DIR / "resourcces", BUNDLE_DIR / "resources", BUNDLE_DIR / "rescources",
+    BUNDLE_DIR / "launcher" / "resourcces", BUNDLE_DIR / "launcher" / "resources",
+    BUNDLE_DIR / "launcher" / "rescources",
+), ("Unbounded-Bold.ttf", "icon.png", "icon.ico"))
+
+BG_DIR = _first_asset_dir((
+    BASE_DIR / "backgrounds",
+    BUNDLE_DIR / "backgrounds",
+    BUNDLE_DIR / "launcher" / "backgrounds",
+    Path.cwd() / "launcher" / "backgrounds",
+), ("backgrounds.py", "default.png"))
+
 ICON = RES_DIR / "icon.png"
-ICON_ICO_CANDIDATES = (BASE_DIR / "icon.ico", RES_DIR / "icon.ico")
+ICON_ICO_CANDIDATES = (BASE_DIR / "icon.ico", RES_DIR / "icon.ico", BUNDLE_DIR / "icon.ico")
 
 def get_app_icon():
     """Возвращает ICO, если оно есть рядом с лаунчером или в resources."""
@@ -42,7 +70,7 @@ def get_app_icon():
 
 DEFAULT_BG = BG_DIR / "default.png"
 
-LAUNCHER_VERSION = "1.0.2"
+LAUNCHER_VERSION = "1.1.0"
 
 GITHUB_REPO = "kevachok/KeverLauncher"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -51,12 +79,31 @@ GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 CLIENT_ID = "YOUR_CLIENT_ID_HERE"
 REDIRECT_URL = "http://localhost:12345/callback"
 
-MC_DIR = Path(minecraft_launcher_lib.utils.get_minecraft_directory())
+
+LEGACY_MC_DIR = Path(minecraft_launcher_lib.utils.get_minecraft_directory())
+APPDATA_DIR = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+MC_DIR = APPDATA_DIR / ".keverlauncher"
 SETTINGS_FILE = MC_DIR / "keverlauncher_settings.json"
 ACCOUNTS_FILE = MC_DIR / "keverlauncher_accounts.json"
+BUILDS_FILE = MC_DIR / "keverlauncher_builds.json"
+BACKGROUNDS_CONFIG = BG_DIR / "backgrounds.py"
 
-# Discord RPC отключён, чтобы RPC.connect() не блокировал запуск лаунчера.
-# При необходимости подключение можно вернуть позже через неблокирующий поток.
+def migrate_launcher_data():
+    """Copy launcher JSON files only; do not copy or delete game files."""
+    MC_DIR.mkdir(parents=True, exist_ok=True)
+    for filename in ("keverlauncher_settings.json", "keverlauncher_accounts.json", "keverlauncher_builds.json"):
+        source = LEGACY_MC_DIR / filename
+        target = MC_DIR / filename
+        if source.is_file() and not target.exists():
+            try:
+                shutil.copy2(source, target)
+                print(f"[Migration] Copied launcher data: {filename}")
+            except OSError as exc:
+                print(f"[Migration] Could not copy {filename}: {exc}")
+
+migrate_launcher_data()
+
+
 RPC = None
 
 start_time = int(time.time())
@@ -67,8 +114,7 @@ FONT_FILES = [
     "Unbounded-Black.ttf",
 ]
 
-# Qt font database must only be accessed after QApplication is created.
-# Loading fonts at module import time can cause a native Qt crash on Windows.
+
 FAMILY = "Segoe UI"
 
 
@@ -133,10 +179,111 @@ THEMES = {
 }
 
 
-def get_background_path(version: str) -> Path:
-    bg = BG_DIR / f"{version}.png"
-    return bg if bg.exists() else DEFAULT_BG
+def load_background_groups() -> dict:
+    """Load groups from backgrounds.py; each variable maps to <variable>.png."""
+    groups = {}
+    if not BACKGROUNDS_CONFIG.is_file():
+        return groups
+    try:
+        tree = ast.parse(BACKGROUNDS_CONFIG.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
 
+                if not (BG_DIR / f"{name}.png").is_file():
+                    continue
+                value = ast.literal_eval(node.value)
+                if isinstance(value, (list, tuple)) and all(isinstance(x, (str, int, float)) for x in value):
+                    groups[name] = [str(x) for x in value]
+    except (OSError, SyntaxError, ValueError, TypeError) as exc:
+        print(f"[Backgrounds] Could not read groups: {exc}")
+    return groups
+
+
+def save_background_groups(groups: dict):
+    BG_DIR.mkdir(parents=True, exist_ok=True)
+    lines = ["# KeverLauncher background groups. Variable name matches the PNG filename.", ""]
+    for name, versions in groups.items():
+        if isinstance(name, str) and name.isidentifier():
+            lines.append(f"{name} = {versions!r}")
+    BACKGROUNDS_CONFIG.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def get_background_path(version: str) -> Path:
+    for group_name, versions in load_background_groups().items():
+        if version in versions:
+            candidate = BG_DIR / f"{group_name}.png"
+            if candidate.is_file():
+                return candidate
+
+    legacy_config = BG_DIR / "backgrounds.json"
+    try:
+        legacy_assignments = json.loads(legacy_config.read_text(encoding="utf-8"))
+        filename = legacy_assignments.get(version) if isinstance(legacy_assignments, dict) else None
+        if filename:
+            candidate = (BG_DIR / str(filename)).resolve()
+            candidate.relative_to(BG_DIR.resolve())
+            if candidate.is_file():
+                return candidate
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    legacy = BG_DIR / f"{version}.png"
+    return legacy if legacy.is_file() else DEFAULT_BG
+
+
+def find_installed_modded_versions(minecraft_dir=None):
+    """Discover existing non-vanilla installations in .minecraft/versions."""
+    root = Path(minecraft_dir or MC_DIR) / "versions"
+    found = []
+    if not root.is_dir():
+        return found
+    markers = ("net.minecraftforge", "forge", "net.fabricmc", "fabric-loader",
+               "neoforge", "net.neoforged", "quilt", "org.quiltmc")
+    for folder in root.iterdir():
+        if not folder.is_dir():
+            continue
+        metadata = folder / f"{folder.name}.json"
+        if not metadata.is_file():
+            continue
+        try:
+            data = json.loads(metadata.read_text(encoding="utf-8"))
+            libs = " ".join(str(x.get("name", "")) for x in data.get("libraries", []) if isinstance(x, dict)).lower()
+            inherits = str(data.get("inheritsFrom", ""))
+            version_type = str(data.get("type", "")).lower()
+            combined = f"{folder.name.lower()} {libs} {inherits.lower()}"
+            if any(marker in combined for marker in markers):
+                loader = next((name for marker, name in (("neoforge", "NeoForge"), ("forge", "Forge"), ("fabric", "Fabric"), ("quilt", "Quilt")) if marker in combined), "Modded")
+                found.append({
+                    "id": f"installed-{folder.name}", "name": folder.name,
+                    "minecraft_version": inherits or folder.name,
+                    "loader_name": loader, "loader_version": "",
+                    "installed_version": folder.name, "directory": str(Path(minecraft_dir or MC_DIR)),
+                    "external": True,
+                })
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+    return found
+
+
+def get_build_base_version(build):
+    """Return the parent Minecraft release for a build, never its own loader ID."""
+    installed_id = str(build.get("installed_version") or "").strip()
+    base = str(build.get("minecraft_version") or "").strip()
+    if base and base != installed_id:
+        return base
+
+
+    directory = Path(build.get("directory") or MC_DIR)
+    if installed_id:
+        metadata = directory / "versions" / installed_id / f"{installed_id}.json"
+        try:
+            data = json.loads(metadata.read_text(encoding="utf-8"))
+            parent = str(data.get("inheritsFrom") or "").strip()
+            if parent and parent != installed_id:
+                return parent
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+    return ""
 
 def normalize_ram_gb(value, default=4):
     """Accept RAM settings such as 8, "8", "8 GB" or "8G"."""
@@ -148,6 +295,158 @@ def normalize_ram_gb(value, default=4):
         return max(1, min(16, ram))
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+_JAVA_VERSION_RE = re.compile(r"(?:version\s+)?[\"']?(\d+)(?:\.(\d+))?", re.IGNORECASE)
+
+
+def required_java_major(minecraft_version: str) -> int:
+    """Return the standard Java major version required by a Minecraft release."""
+    match = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", str(minecraft_version or ""))
+    if not match:
+
+        return 21
+    major, minor, patch = (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+    if major > 1:
+        return 21
+    if minor <= 16:
+        return 8
+    if minor == 17:
+        return 16
+    if 18 <= minor < 20:
+        return 17
+    if minor == 20 and patch < 5:
+        return 17
+    return 21
+
+
+def _normalize_java_executable(value):
+    """Resolve a Java path or Java home directory to java.exe (Windows)."""
+    if not value:
+        return ""
+    try:
+        path = Path(os.path.expandvars(str(value).strip().strip('"'))).expanduser()
+        if path.is_dir():
+            candidates = [path / "bin" / "java.exe", path / "bin" / "javaw.exe",
+                          path / "java.exe", path / "javaw.exe"]
+            return str(next((p.resolve() for p in candidates if p.is_file()), ""))
+        if path.name.lower() == "javaw.exe":
+            sibling = path.with_name("java.exe")
+            if sibling.is_file():
+                return str(sibling.resolve())
+        if path.is_file() and path.name.lower() in ("java.exe", "javaw.exe", "java"):
+            return str(path.resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return ""
+
+
+def _probe_java_major(java_executable):
+    """Run java -version and return its major version, or None."""
+    try:
+        result = subprocess.run(
+            [str(java_executable), "-version"],
+            capture_output=True, text=True, timeout=8, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        output = (result.stdout or "") + "\n" + (result.stderr or "")
+        match = _JAVA_VERSION_RE.search(output)
+        if not match:
+            return None
+        first = int(match.group(1))
+        second = int(match.group(2) or 0)
+        return second if first == 1 and second else first
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def discover_java_installations():
+    """Find and verify Java installations from environment, PATH, launcher-lib and common Windows locations."""
+    raw_candidates = []
+    for env_name in ("JAVA_HOME", "JDK_HOME", "JRE_HOME"):
+        if os.environ.get(env_name):
+            raw_candidates.append(os.environ[env_name])
+    for command_name in ("java.exe", "javaw.exe", "java"):
+        found = shutil.which(command_name)
+        if found:
+            raw_candidates.append(found)
+
+    try:
+        found_versions = minecraft_launcher_lib.java_utils.find_system_java_versions()
+        for item in found_versions or []:
+            if isinstance(item, dict):
+                raw_candidates.append(item.get("path") or item.get("java_path") or item.get("executable"))
+            else:
+                raw_candidates.append(item)
+    except Exception as exc:
+        print(f"[Java] minecraft-launcher-lib detection failed: {exc}")
+
+    if os.name == "nt":
+        program_files = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                         os.environ.get("LOCALAPPDATA")]
+        for base in filter(None, program_files):
+            base_path = Path(base)
+            for relative in ("Java", "Eclipse Adoptium", "Microsoft", "Amazon Corretto", "BellSoft"):
+                root = base_path / relative
+                if root.is_dir():
+                    try:
+                        for candidate in root.glob("*/bin/java.exe"):
+                            raw_candidates.append(candidate)
+                    except OSError:
+                        pass
+
+        runtime_root = MC_DIR / "runtime"
+        if runtime_root.is_dir():
+            try:
+                for candidate in runtime_root.glob("**/bin/java.exe"):
+                    raw_candidates.append(candidate)
+            except OSError:
+                pass
+
+    checked = {}
+    for raw in raw_candidates:
+        executable = _normalize_java_executable(raw)
+        if not executable:
+            continue
+        key = os.path.normcase(os.path.abspath(executable))
+        if key in checked:
+            continue
+        major = _probe_java_major(executable)
+        if major:
+            checked[key] = {"path": executable, "major": major}
+    return sorted(checked.values(), key=lambda item: (item["major"], item["path"]))
+
+
+def select_java_for_minecraft(minecraft_version, manual_path=""):
+    """Select a verified Java executable compatible with the target Minecraft release."""
+    required = required_java_major(minecraft_version)
+    if manual_path:
+        executable = _normalize_java_executable(manual_path)
+        if not executable:
+            raise RuntimeError(f"Указанный путь Java не найден или не является java.exe: {manual_path}")
+        actual = _probe_java_major(executable)
+        if actual is None:
+            raise RuntimeError(f"Не удалось определить версию Java: {executable}")
+        if actual != required:
+            raise RuntimeError(
+                f"Для Minecraft {minecraft_version} рекомендуется Java {required}, "
+                f"но вручную выбрана Java {actual}. Укажите Java {required} или включите автоопределение."
+            )
+        return executable, actual, required
+
+    installations = discover_java_installations()
+    matching = [item for item in installations if item["major"] == required]
+    if matching:
+
+
+        return matching[0]["path"], matching[0]["major"], required
+
+    available = ", ".join(f"Java {item['major']} ({item['path']})" for item in installations) or "не найдена"
+    raise RuntimeError(
+        f"Для Minecraft {minecraft_version} требуется Java {required}, но подходящая версия не найдена.\\n"
+        f"Обнаружено: {available}\n"
+        "Установите нужную Java или укажите её путь в настройках KeverLauncher."
+    )
 
 
 def load_settings():
@@ -167,7 +466,14 @@ def load_settings():
                 for k, v in default.items():
                     if k not in data:
                         data[k] = v
-                # Older settings files may store values like "8 GB".
+
+                try:
+                    configured = Path(str(data.get("mc_path", ""))).expanduser().resolve()
+                    if configured == LEGACY_MC_DIR.expanduser().resolve():
+                        data["mc_path"] = str(MC_DIR)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
                 data["ram"] = normalize_ram_gb(data.get("ram", default["ram"]))
                 return data
         except Exception:
@@ -206,6 +512,24 @@ def save_accounts(accounts: dict):
             json.dump(accounts, f, indent=4, ensure_ascii=False)
     except Exception as e:
         print(f"[Accounts] Save error: {e}")
+
+
+def load_builds():
+    if BUILDS_FILE.is_file():
+        try:
+            data = json.loads(BUILDS_FILE.read_text(encoding="utf-8"))
+            return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[Builds] Could not read profiles: {exc}")
+    return []
+
+
+def save_builds(builds):
+    try:
+        MC_DIR.mkdir(parents=True, exist_ok=True)
+        BUILDS_FILE.write_text(json.dumps(builds, indent=4, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        print(f"[Builds] Save error: {exc}")
 
 
 def build_global_stylesheet(theme_name: str) -> str:
@@ -338,7 +662,12 @@ class BackgroundWidget(QWidget):
         self._pixmap = QPixmap()
 
     def set_pixmap(self, path: Path):
-        self._pixmap = QPixmap(str(path))
+        path = Path(path)
+        self._pixmap = QPixmap(str(path)) if path.is_file() else QPixmap()
+        if self._pixmap.isNull():
+            print(f"[Backgrounds] Image could not be loaded: {path} (BG_DIR={BG_DIR})")
+        else:
+            print(f"[Backgrounds] Loaded: {path}")
         self.update()
 
     def paintEvent(self, event):
@@ -368,8 +697,8 @@ class OverlayWidget(QWidget):
         self._color = QColor(30, 34, 40, 191)
 
     def set_overlay_color(self, color_str: str):
-        # QColor does not consistently parse CSS rgba(...) strings. Parse them
-        # explicitly so the Light theme does not keep the default dark overlay.
+
+
         match = re.fullmatch(
             r"\\s*rgba\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)\\s*",
             color_str,
@@ -481,7 +810,7 @@ class MinecraftSettingsDialog(QDialog):
     def __init__(self, parent=None, current_path="", current_java="", current_ram=4, auto_java=True):
         super().__init__(parent)
         self.setWindowTitle("Настройки Minecraft")
-        self.resize(600, 400)
+        self.resize(600, 455)
         layout = QVBoxLayout(self)
 
         mc_label = QLabel("Путь к Minecraft:")
@@ -499,6 +828,14 @@ class MinecraftSettingsDialog(QDialog):
         mc_browse_btn.clicked.connect(self.browse_mc_path)
         mc_path_layout.addWidget(mc_browse_btn)
         layout.addLayout(mc_path_layout)
+
+        open_folder_btn = QPushButton("Открыть папку Minecraft")
+        open_folder_btn.setObjectName("secondaryBtn")
+        open_folder_btn.clicked.connect(self.open_mc_folder)
+        layout.addWidget(open_folder_btn)
+        folder_hint = QLabel("Игровые файлы будут храниться отдельно от стандартной .minecraft.")
+        folder_hint.setWordWrap(True)
+        layout.addWidget(folder_hint)
 
         java_label = QLabel("Путь к Java:")
         java_label.setStyleSheet("font-family: 'Unbounded'; font-weight: 700; font-size: 14px; margin-top: 20px;")
@@ -571,6 +908,19 @@ class MinecraftSettingsDialog(QDialog):
         if path:
             self.path_edit.setText(path)
 
+    def open_mc_folder(self):
+        path = Path(self.path_edit.text()).expanduser()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(path))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as exc:
+            QMessageBox.warning(self, "Папка Minecraft", f"Не удалось открыть папку:\n{exc}")
+
     def browse_java_path(self):
         path, _ = QFileDialog.getOpenFileName(self, "Выберите java.exe", "", "Executable (*.exe)")
         if path:
@@ -578,28 +928,35 @@ class MinecraftSettingsDialog(QDialog):
 
     def auto_detect_java(self):
         try:
-            java_versions = minecraft_launcher_lib.java_utils.find_system_java_versions()
-            if java_versions:
-                java_path = java_versions[0].get("path", "")
-                if java_path:
-                    self.java_edit.setText(java_path)
-                    QMessageBox.information(self, "Java найдена", f"Найдено версий Java: {len(java_versions)}\nИспользуется: {java_path}")
-                else:
-                    QMessageBox.warning(self, "Java не найдена", "Не удалось определить путь к Java.")
+            installations = discover_java_installations()
+            if installations:
+                self.java_edit.setText("Автоматически")
+                found = "\n".join(f"Java {item['major']}: {item['path']}" for item in installations)
+                QMessageBox.information(
+                    self, "Java найдена",
+                    "Автоопределение включено. При запуске KeverLauncher выберет Java "
+                    "по версии Minecraft и проверит её фактический запуск.\n\n" + found
+                )
             else:
-                QMessageBox.warning(self, "Java не найдена", "Системные версии Java не обнаружены.")
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", f"Не удалось найти Java: {e}")
+                self.java_edit.setText("Автоматически")
+                QMessageBox.warning(
+                    self, "Java не найдена",
+                    "Не удалось обнаружить установленную Java. При запуске будет показана ошибка "
+                    "с требуемой версией. Можно также указать java.exe вручную."
+                )
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось найти Java: {exc}")
 
 
 class HomePage(QWidget):
     play_clicked = pyqtSignal()
     version_changed = pyqtSignal(str)
 
-    def __init__(self, versions_list, last_version="", parent=None):
+    def __init__(self, versions_list, last_version="", builds=None, parent=None):
         super().__init__(parent)
         self.setObjectName("homePage")
         self.versions_list = versions_list
+        self.builds = list(builds or [])
 
         stacked = QStackedLayout(self)
         stacked.setStackingMode(QStackedLayout.StackingMode.StackAll)
@@ -626,14 +983,39 @@ class HomePage(QWidget):
         version_layout.addWidget(v_label)
 
         self.version_combo = QComboBox()
-        self.version_combo.addItems(versions_list)
-        if last_version and last_version in versions_list:
-            self.version_combo.setCurrentText(last_version)
+
+        builds_by_base = {}
+        ungrouped_builds = []
+        for build in self.builds:
+            base = get_build_base_version(build)
+            if base:
+                builds_by_base.setdefault(base, []).append(build)
+            else:
+                ungrouped_builds.append(build)
+        ordered_base_versions = list(versions_list)
+        for base in builds_by_base:
+            if base not in ordered_base_versions:
+                ordered_base_versions.append(base)
+        for base_version in ordered_base_versions:
+            for build in builds_by_base.get(base_version, []):
+                build_label = f"◆ {build.get('name') or build.get('installed_version')} ({build.get('loader_name', 'Modded')})"
+                self.version_combo.addItem(build_label, build)
+            self.version_combo.addItem(base_version, None)
+
+
+        for build in ungrouped_builds:
+            build_label = f"◆ {build.get('name') or build.get('installed_version')} ({build.get('loader_name', 'Modded')})"
+            self.version_combo.addItem(build_label, build)
+        if last_version:
+            for index in range(self.version_combo.count()):
+                if self.version_combo.itemText(index) == last_version:
+                    self.version_combo.setCurrentIndex(index)
+                    break
         self.version_combo.setStyleSheet("""
             QComboBox { background-color: #2a2f3a; border: 1px solid #3a3f4b; border-radius: 4px; padding: 8px 12px; font-family: 'Unbounded'; font-weight: 700; font-size: 14px; color: #ffffff; }
             QComboBox::drop-down { border: none; }
         """)
-        self.version_combo.currentTextChanged.connect(self.on_version_changed)
+        self.version_combo.currentIndexChanged.connect(self.on_version_changed)
         version_layout.addWidget(self.version_combo)
         overlay_layout.addLayout(version_layout)
 
@@ -648,17 +1030,70 @@ class HomePage(QWidget):
         overlay_layout.addWidget(play_btn)
 
         stacked.addWidget(self.overlay)
-        # StackAll keeps every page visible, but the first page remains on top
-        # unless the current index is changed. Raise the overlay so its labels,
-        # version selector and Play button are visible above the background.
+
+
         stacked.setCurrentWidget(self.overlay)
-        self.update_background(self.version_combo.currentText())
+        self.update_background(self.current_base_version())
+
+    def current_base_version(self):
+        build = self.version_combo.currentData()
+        if isinstance(build, dict):
+            return str(build.get("minecraft_version") or build.get("installed_version") or "")
+        return self.version_combo.currentText()
+
+    def selected_build(self):
+        build = self.version_combo.currentData()
+        return build if isinstance(build, dict) else None
+
+    def set_builds(self, builds):
+        current_build = self.selected_build()
+        current_build_id = current_build.get("id") if current_build else None
+        current_base = self.current_base_version()
+        self.builds = list(builds or [])
+        builds_by_base = {}
+        ungrouped_builds = []
+        for build in self.builds:
+            base = get_build_base_version(build)
+            if base:
+                builds_by_base.setdefault(base, []).append(build)
+            else:
+                ungrouped_builds.append(build)
+        ordered_bases = list(self.versions_list)
+        for base in builds_by_base:
+            if base not in ordered_bases:
+                ordered_bases.append(base)
+        self.version_combo.blockSignals(True)
+        self.version_combo.clear()
+        for base in ordered_bases:
+            for build in builds_by_base.get(base, []):
+                label = f"◆ {build.get('name') or build.get('installed_version')} ({build.get('loader_name', 'Modded')})"
+                self.version_combo.addItem(label, build)
+            self.version_combo.addItem(base, None)
+        for build in ungrouped_builds:
+            label = f"◆ {build.get('name') or build.get('installed_version')} ({build.get('loader_name', 'Modded')})"
+            self.version_combo.addItem(label, build)
+        restored = False
+        if current_build_id:
+            for index in range(self.version_combo.count()):
+                item = self.version_combo.itemData(index)
+                if isinstance(item, dict) and item.get("id") == current_build_id:
+                    self.version_combo.setCurrentIndex(index)
+                    restored = True
+                    break
+        if not restored:
+            for index in range(self.version_combo.count()):
+                if self.version_combo.itemData(index) is None and self.version_combo.itemText(index) == current_base:
+                    self.version_combo.setCurrentIndex(index)
+                    break
+        self.version_combo.blockSignals(False)
+        self.update_background(self.current_base_version())
 
     def update_background(self, version: str):
         bg_path = get_background_path(version)
         self.bg_widget.set_pixmap(bg_path)
 
-    def on_version_changed(self, version: str):
+    def on_version_changed(self, index: int):
+        version = self.current_base_version()
         self.update_background(version)
         self.version_changed.emit(version)
 
@@ -666,22 +1101,240 @@ class HomePage(QWidget):
         self.play_clicked.emit()
 
 
+class BackgroundsDialog(QDialog):
+    """Create a background group shared by multiple installed modded builds."""
+    def __init__(self, builds, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Настройка фонов сборок")
+        self.setMinimumSize(500, 560)
+        self.builds = list(builds)
+        self.selected_file = ""
+        self.groups = load_background_groups()
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Фон назначается только сборкам. Выберите изображение и отметьте сборки, которые будут использовать его совместно."))
+        self.file_label = QLabel("Файл не выбран")
+        self.file_label.setWordWrap(True)
+        layout.addWidget(self.file_label)
+        choose = QPushButton("Выбрать изображение…")
+        choose.clicked.connect(self.choose_image)
+        layout.addWidget(choose)
+        self.version_list = QListWidget()
+        self.version_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        for build in self.builds:
+
+            version_key = str(build.get("minecraft_version") or build.get("installed_version") or build.get("name") or "").strip()
+            if not version_key:
+                continue
+            label = f"{build.get('name') or build.get('installed_version') or version_key}  •  Minecraft {version_key} • {build.get('loader_name', 'Modded')}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, version_key)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            already_assigned = any(version_key in values for values in self.groups.values())
+            item.setCheckState(Qt.CheckState.Checked if already_assigned else Qt.CheckState.Unchecked)
+            self.version_list.addItem(item)
+        layout.addWidget(self.version_list, 1)
+        buttons = QHBoxLayout()
+        save = QPushButton("Сохранить")
+        cancel = QPushButton("Отмена")
+        save.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(save)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+    def choose_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Выберите фон", str(BG_DIR), "Изображения (*.png *.jpg *.jpeg *.webp)")
+        if path:
+            self.selected_file = path
+            self.file_label.setText(path)
+
+    def apply_assignments(self):
+        selected = []
+        for index in range(self.version_list.count()):
+            item = self.version_list.item(index)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.append(item.data(Qt.ItemDataRole.UserRole))
+        if not self.selected_file or not selected:
+            return False
+
+
+        for group_name in list(self.groups):
+            self.groups[group_name] = [v for v in self.groups[group_name] if v not in selected]
+            if not self.groups[group_name]:
+                self.groups.pop(group_name)
+                old_image = BG_DIR / f"{group_name}.png"
+                if old_image.exists():
+                    try:
+                        old_image.unlink()
+                    except OSError:
+                        pass
+
+        used = set(self.groups)
+        suffix = 0
+        while True:
+            letter = chr(ord('a') + suffix) if suffix < 26 else f"a{suffix}"
+            group_name = f"background_{letter}"
+            if group_name not in used:
+                break
+            suffix += 1
+
+        source = Path(self.selected_file)
+        import shutil
+        target = BG_DIR / f"{group_name}.png"
+        if source.suffix.lower() == ".png":
+            shutil.copy2(source, target)
+        else:
+            pixmap = QPixmap(str(source))
+            if pixmap.isNull() or not pixmap.save(str(target), "PNG"):
+                return False
+        self.groups[group_name] = selected
+        save_background_groups(self.groups)
+        return True
+
+
+class BuildCreateDialog(QDialog):
+    LOADER_IDS = {"Forge": "forge", "Fabric": "fabric", "NeoForge": "neoforge"}
+
+    def __init__(self, versions, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Создать сборку")
+        self.resize(460, 300)
+        self.setStyleSheet(dialog_stylesheet(getattr(parent, "settings", {}).get("theme", "Dark")))
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Название сборки:"))
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Например, Survival Modpack")
+        layout.addWidget(self.name_edit)
+        layout.addWidget(QLabel("Версия Minecraft:"))
+        self.mc_combo = QComboBox()
+        self.mc_combo.addItems(versions)
+        layout.addWidget(self.mc_combo)
+        layout.addWidget(QLabel("Загрузчик модов:"))
+        self.loader_combo = QComboBox()
+        self.loader_combo.addItems(["Vanilla", "Forge", "Fabric", "NeoForge"])
+        layout.addWidget(self.loader_combo)
+        layout.addWidget(QLabel("Версия загрузчика:"))
+        self.loader_version_combo = QComboBox()
+        layout.addWidget(self.loader_version_combo)
+        self.loader_hint = QLabel("Для Vanilla загрузчик не требуется.")
+        self.loader_hint.setWordWrap(True)
+        layout.addWidget(self.loader_hint)
+        self.loader_combo.currentTextChanged.connect(self.refresh_loader_versions)
+        self.mc_combo.currentTextChanged.connect(self.refresh_loader_versions)
+        self.refresh_loader_versions()
+        buttons = QHBoxLayout()
+        create_btn = QPushButton("Создать")
+        create_btn.setObjectName("actionBtn")
+        create_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Отмена")
+        cancel_btn.setObjectName("secondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(create_btn)
+        buttons.addWidget(cancel_btn)
+        layout.addLayout(buttons)
+
+    def refresh_loader_versions(self):
+        loader_name = self.loader_combo.currentText()
+        mc_version = self.mc_combo.currentText()
+        self.loader_version_combo.clear()
+        if loader_name == "Vanilla":
+            self.loader_version_combo.setEnabled(False)
+            self.loader_hint.setText("Будет создана обычная версия Minecraft.")
+            return
+        self.loader_version_combo.setEnabled(True)
+        try:
+            loader = minecraft_launcher_lib.mod_loader.get_mod_loader(self.LOADER_IDS[loader_name])
+            if not loader.is_minecraft_version_supported(mc_version):
+                self.loader_hint.setText(f"{loader_name} не поддерживает Minecraft {mc_version}.")
+                return
+            try:
+                versions = loader.get_loader_versions(mc_version, True)
+            except TypeError:
+                versions = loader.get_loader_versions(mc_version)
+            self.loader_version_combo.addItems(versions)
+            self.loader_hint.setText(f"Доступно стабильных версий: {len(versions)}.")
+        except Exception as exc:
+            self.loader_hint.setText(
+                "Не удалось получить версии. Требуется minecraft-launcher-lib 8.0+.\n" + str(exc)
+            )
+
+    def get_profile(self):
+        loader_name = self.loader_combo.currentText()
+        return {
+            "name": self.name_edit.text().strip(),
+            "minecraft_version": self.mc_combo.currentText(),
+            "loader_name": loader_name,
+            "loader_id": self.LOADER_IDS.get(loader_name, "vanilla"),
+            "loader_version": self.loader_version_combo.currentText(),
+        }
+
+
 class BuildsPage(QWidget):
-    def __init__(self, parent=None):
+    create_clicked = pyqtSignal()
+    launch_clicked = pyqtSignal(dict)
+    delete_clicked = pyqtSignal(dict)
+
+    def __init__(self, builds=None, parent=None):
         super().__init__(parent)
         self.setObjectName("buildsPage")
+        self.builds = builds if builds is not None else []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(40, 40, 40, 40)
-        layout.setSpacing(20)
-
+        layout.setSpacing(16)
         title = QLabel("Сборки")
         title.setStyleSheet("font-family: 'Unbounded'; font-weight: 900; font-size: 32px;")
         layout.addWidget(title)
-
-        desc = QLabel("Данный раздел в разработке")
-        desc.setStyleSheet("font-family: 'Unbounded'; font-weight: 700; font-size: 14px;")
+        desc = QLabel("Создавайте отдельные установки Minecraft с Forge, Fabric и NeoForge.")
+        desc.setWordWrap(True)
         layout.addWidget(desc)
-        layout.addStretch()
+        self.builds_list = QListWidget()
+        self.builds_list.setMinimumHeight(260)
+        layout.addWidget(self.builds_list, 1)
+        buttons = QHBoxLayout()
+        create_btn = QPushButton("+ Создать сборку")
+        create_btn.setObjectName("actionBtn")
+        create_btn.clicked.connect(self.create_clicked.emit)
+        buttons.addWidget(create_btn)
+        launch_btn = QPushButton("▶ Запустить")
+        launch_btn.setObjectName("secondaryBtn")
+        launch_btn.clicked.connect(self.launch_selected)
+        buttons.addWidget(launch_btn)
+        delete_btn = QPushButton("Удалить")
+        delete_btn.setObjectName("secondaryBtn")
+        delete_btn.clicked.connect(self.delete_selected)
+        buttons.addWidget(delete_btn)
+        layout.addLayout(buttons)
+        self.refresh_list()
+
+    def refresh_list(self):
+        self.builds_list.clear()
+        for build in self.builds:
+            loader = build.get("loader_name", "Vanilla")
+            detail = f"{build.get('name', 'Без названия')} • Minecraft {build.get('minecraft_version', '?')} • {loader}"
+            if build.get("loader_version"):
+                detail += f" {build['loader_version']}"
+            item = QListWidgetItem(detail)
+
+            background_key = str(build.get("minecraft_version") or build.get("installed_version") or "")
+            background_path = get_background_path(background_key) if background_key else DEFAULT_BG
+            if background_path.is_file():
+                item.setIcon(QIcon(str(background_path)))
+            item.setData(Qt.ItemDataRole.UserRole, build)
+            self.builds_list.addItem(item)
+
+    def selected_build(self):
+        item = self.builds_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def launch_selected(self):
+        build = self.selected_build()
+        if build:
+            self.launch_clicked.emit(build)
+
+    def delete_selected(self):
+        build = self.selected_build()
+        if build:
+            self.delete_clicked.emit(build)
 
 
 class AccountsPage(QWidget):
@@ -791,6 +1444,7 @@ class SettingsPage(QWidget):
     theme_clicked = pyqtSignal()
     language_clicked = pyqtSignal()
     mc_settings_clicked = pyqtSignal()
+    backgrounds_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -828,10 +1482,14 @@ class SettingsPage(QWidget):
         s3.clicked.connect(self.mc_settings_clicked.emit)
         settings_group.addWidget(s3)
 
+        s4 = QPushButton("🖼  Настройка фонов")
+        s4.setFixedHeight(50)
+        s4.setObjectName("settingsBtn")
+        s4.clicked.connect(self.backgrounds_clicked.emit)
+        settings_group.addWidget(s4)
+
         layout.addLayout(settings_group)
         layout.addStretch()
-
-
 
 
 class UpdateChecker(QThread):
@@ -841,6 +1499,7 @@ class UpdateChecker(QThread):
 
     def run(self):
         import urllib.request
+        import ssl
 
         try:
             request = urllib.request.Request(
@@ -850,7 +1509,33 @@ class UpdateChecker(QThread):
                     "User-Agent": "KeverLauncher",
                 },
             )
-            with urllib.request.urlopen(request, timeout=6) as response:
+
+
+            ssl_context = None
+            try:
+                import certifi
+                ssl_context = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                ssl_context = ssl.create_default_context()
+
+            try:
+                response_context = urllib.request.urlopen(
+                    request, timeout=12, context=ssl_context
+                )
+            except ssl.SSLCertVerificationError as ssl_error:
+
+
+                if ssl_context is None:
+                    raise
+                try:
+                    system_context = ssl.create_default_context()
+                    response_context = urllib.request.urlopen(
+                        request, timeout=12, context=system_context
+                    )
+                except ssl.SSLError:
+                    raise ssl_error
+
+            with response_context as response:
                 release = json.loads(response.read().decode("utf-8"))
 
             latest_version = str(release.get("tag_name", "")).strip()
@@ -859,7 +1544,7 @@ class UpdateChecker(QThread):
                 raise ValueError("GitHub не вернул номер последнего релиза.")
 
             def version_parts(value):
-                # Поддерживает теги вида 1.2.3 и v1.2.3.
+
                 numbers = re.findall(r"\d+", value)
                 return tuple(int(part) for part in numbers) if numbers else ()
 
@@ -877,7 +1562,236 @@ class UpdateChecker(QThread):
             if latest > current:
                 self.update_available.emit(latest_version, release_url)
         except Exception as exc:
-            self.check_failed.emit(str(exc))
+            message = str(exc)
+            if isinstance(exc, ssl.SSLError) or "CERTIFICATE_VERIFY_FAILED" in message:
+                message = (
+                        "Не удалось проверить SSL-сертификат GitHub. "
+                        "Проверьте дату и время Windows, обновите сертификаты "
+                        "Windows/Python и проверьте HTTPS-фильтрацию антивируса "
+                        "или прокси. Проверка сертификата не отключалась. Подробности: "
+                        + message
+                )
+            self.check_failed.emit(message)
+
+
+def _library_allowed_on_windows(library):
+    """Evaluate the common Mojang library OS rules for this Windows launcher."""
+    rules = library.get("rules")
+    if not rules:
+        return True
+    allowed = False
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        os_rule = rule.get("os") or {}
+        name = os_rule.get("name")
+        matches = not name or name == "windows"
+        if matches and "arch" in os_rule:
+            arch = str(os_rule.get("arch", "")).lower()
+            matches = ("64" in arch) if arch else True
+        if matches:
+            allowed = rule.get("action") == "allow"
+    return allowed
+
+
+def _maven_library_path(library):
+    """Return a Maven artifact path when downloads.artifact.path is absent."""
+    name = str(library.get("name") or "")
+    parts = name.split(":")
+    if len(parts) < 3:
+        return None
+    group, artifact, version = parts[:3]
+    classifier = parts[3] if len(parts) > 3 else ""
+    filename = f"{artifact}-{version}" + (f"-{classifier}" if classifier else "") + ".jar"
+    return Path(*group.split(".")) / artifact / version / filename
+
+
+def build_version_classpath(minecraft_directory, version_id):
+    """
+    Build a complete Windows classpath from the selected version and its
+    inheritsFrom chain. This is a fallback for launcher-lib builds that omit
+    -cp while still returning a command containing Fabric/Forge mainClass.
+    """
+    root = Path(minecraft_directory)
+    versions_root = root / "versions"
+    current_id = str(version_id)
+    visited = set()
+    manifests = []
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        manifest_path = versions_root / current_id / f"{current_id}.json"
+        if not manifest_path.is_file():
+            break
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Не удалось прочитать JSON версии {current_id}: {exc}")
+        manifests.append((current_id, data))
+        current_id = str(data.get("inheritsFrom") or "").strip()
+
+    if not manifests:
+        raise RuntimeError(f"Не найден JSON установленной версии: {version_id}")
+
+    entries = []
+    seen = set()
+    libraries_root = root / "libraries"
+
+
+    for _manifest_id, data in manifests:
+        for library in data.get("libraries", []) or []:
+            if not isinstance(library, dict) or not _library_allowed_on_windows(library):
+                continue
+            downloads = library.get("downloads") or {}
+            artifact = downloads.get("artifact") or {}
+            rel_path = artifact.get("path") or _maven_library_path(library)
+            if not rel_path:
+                continue
+            candidate = (libraries_root / Path(str(rel_path).replace("/", os.sep))).resolve()
+            try:
+                candidate.relative_to(libraries_root.resolve())
+            except ValueError:
+                continue
+            if candidate.is_file():
+                value = str(candidate)
+                if value not in seen:
+                    seen.add(value)
+                    entries.append(value)
+
+
+    selected_data = manifests[0][1]
+    selected_main = str(selected_data.get("mainClass") or "")
+    selected_id = str(manifests[0][0]).lower()
+    is_forge_family = (
+            selected_main.startswith("cpw.mods.") or
+            "forge" in selected_id or
+            "neoforge" in selected_id
+    )
+
+
+    if not is_forge_family:
+        base_data = manifests[-1][1]
+        jar_id = str(base_data.get("jar") or manifests[-1][0])
+        client_jar = versions_root / jar_id / f"{jar_id}.jar"
+        if not client_jar.is_file():
+            for manifest_id, _ in reversed(manifests):
+                candidate = versions_root / manifest_id / f"{manifest_id}.jar"
+                if candidate.is_file():
+                    client_jar = candidate
+                    break
+        if client_jar.is_file():
+            value = str(client_jar.resolve())
+            if value not in seen:
+                entries.append(value)
+
+    if not entries:
+        raise RuntimeError(
+            f"Не удалось собрать classpath для {version_id}: "
+            f"в {libraries_root} не найдены библиотеки загрузчика. "
+            "Проверьте установку Forge/Fabric/NeoForge."
+        )
+    return ";".join(entries)
+
+
+def ensure_modloader_classpath(command, minecraft_directory, version_id):
+    """Validate and repair mod-loader classpaths, including existing -cp values."""
+    versions_root = Path(minecraft_directory) / "versions"
+    manifest_path = versions_root / str(version_id) / f"{version_id}.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Не удалось прочитать JSON версии {version_id}: {exc}")
+
+    main_class = str(data.get("mainClass") or "")
+    known_modloader_mains = (
+        "net.fabricmc.loader.impl.launch.knot.KnotClient",
+        "cpw.mods.modlauncher.Launcher",
+        "net.neoforged.fml.loading.targets.CommonLaunchHandler",
+        "org.quiltmc.loader.impl.launch.knot.KnotClient",
+    )
+    is_modloader = bool(main_class) and (
+            main_class in known_modloader_mains or
+            main_class.startswith("cpw.mods.") or
+            "forge" in main_class.lower() or
+            "fabric" in main_class.lower() or
+            "quilt" in main_class.lower()
+    )
+    if not is_modloader:
+        return command
+
+    command = list(command)
+    flags = {"-cp", "-classpath", "--class-path"}
+    cp_index = next((i for i, arg in enumerate(command) if str(arg) in flags), None)
+    if cp_index is None:
+        try:
+            main_index = next(i for i, arg in enumerate(command) if str(arg) == main_class)
+        except StopIteration:
+            raise RuntimeError(
+                f"Команда запуска не содержит mainClass {main_class}. "
+                "Проверьте JSON модлоадера."
+            )
+        classpath = build_version_classpath(minecraft_directory, version_id)
+        return command[:main_index] + ["-cp", classpath] + command[main_index:]
+
+    if cp_index + 1 >= len(command):
+        raise RuntimeError("В команде запуска найден -cp, но значение classpath отсутствует.")
+
+
+    generated = build_version_classpath(minecraft_directory, version_id)
+    existing_parts = str(command[cp_index + 1]).split(os.pathsep)
+    generated_parts = generated.split(os.pathsep)
+
+
+    is_forge_family = (
+            main_class.startswith("cpw.mods.") or
+            "forge" in str(version_id).lower() or
+            "neoforge" in str(version_id).lower()
+    )
+    excluded_client_jars = set()
+    if is_forge_family:
+        current_id = str(version_id)
+        visited = set()
+        while current_id and current_id not in visited:
+            visited.add(current_id)
+            current_manifest = versions_root / current_id / f"{current_id}.json"
+            if not current_manifest.is_file():
+                break
+            try:
+                current_data = json.loads(current_manifest.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError):
+                break
+            parent_id = str(current_data.get("inheritsFrom") or "").strip()
+            if not parent_id:
+                jar_id = str(current_data.get("jar") or current_id)
+                excluded_client_jars.add(os.path.normcase(os.path.normpath(
+                    str((versions_root / jar_id / f"{jar_id}.jar").resolve())
+                )))
+                break
+            current_id = parent_id
+
+    merged = []
+    seen = set()
+    for item in existing_parts + generated_parts:
+        item = item.strip().strip('"')
+        if not item:
+            continue
+        normalized = os.path.normcase(os.path.normpath(str(Path(item).resolve())))
+        if normalized in excluded_client_jars:
+            continue
+        key = os.path.normcase(os.path.normpath(item))
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    command[cp_index + 1] = os.pathsep.join(merged)
+
+
+    if main_class.endswith("KnotClient") and not any(
+            "fabric-loader" in Path(item).as_posix().lower() for item in merged
+    ):
+        raise RuntimeError(
+            f"В JSON версии {version_id} не найден JAR fabric-loader в classpath. "
+            "Проверьте libraries в JSON и наличие net/fabricmc/fabric-loader/*.jar."
+        )
+    return command
 
 
 class MainWindow(QWidget):
@@ -887,6 +1801,16 @@ class MainWindow(QWidget):
 
         self.settings = load_settings()
         self.accounts_data = load_accounts()
+        self.builds = load_builds()
+        self._launch_build = None
+        self._minecraft_process = None
+        self._minecraft_log_path = None
+        self._launch_progress_dialog = None
+        self._launch_progress_label = None
+        self._launch_progress_bar = None
+        self._launch_monitor = QTimer(self)
+        self._launch_monitor.setInterval(1500)
+        self._launch_monitor.timeout.connect(self._check_minecraft_process)
 
         last_ver = self.settings.get("last_version", "")
         self.current_version = last_ver if last_ver in versions else (versions[0] if versions else "1.21.4")
@@ -931,8 +1855,8 @@ class MainWindow(QWidget):
         main_layout.addWidget(sidebar)
 
         self.content_stack = QStackedWidget()
-        self.home_page = HomePage(versions, self.current_version)
-        self.builds_page = BuildsPage()
+        self.home_page = HomePage(versions, self.current_version, self.builds + find_installed_modded_versions())
+        self.builds_page = BuildsPage(self.builds + find_installed_modded_versions())
         self.accounts_page = AccountsPage(self.accounts_data)
         self.settings_page = SettingsPage()
 
@@ -954,8 +1878,12 @@ class MainWindow(QWidget):
         self.settings_page.theme_clicked.connect(self._on_theme)
         self.settings_page.language_clicked.connect(self._on_language)
         self.settings_page.mc_settings_clicked.connect(self._on_mc_settings)
+        self.settings_page.backgrounds_clicked.connect(self._on_backgrounds)
         self.accounts_page.microsoft_clicked.connect(self._on_microsoft)
         self.accounts_page.account_selected.connect(self._on_account_selected)
+        self.builds_page.create_clicked.connect(self._on_create_build)
+        self.builds_page.launch_clicked.connect(self._on_build_launch)
+        self.builds_page.delete_clicked.connect(self._on_delete_build)
 
         self.setWindowTitle("KeverLauncher")
         self.resize(1270, 720)
@@ -966,7 +1894,7 @@ class MainWindow(QWidget):
         self._set_active_button(self.btn_home)
         self.show()
 
-        # Проверяем обновления в фоне, не задерживая открытие лаунчера.
+
         self.update_checker = UpdateChecker(self)
         self.update_checker.update_available.connect(self._on_update_available)
         self.update_checker.check_failed.connect(
@@ -998,9 +1926,7 @@ class MainWindow(QWidget):
         self.settings["theme"] = theme_name
         t = THEMES.get(theme_name, THEMES["Dark"])
 
-        # Always rebuild local styles from their ORIGINAL stylesheet.
-        # Replacing colors in the already-modified stylesheet caused the bug:
-        # Light -> Dark could not restore colors that had been overwritten.
+
         color_map = {
             "#2a2f3a": t["input_bg"],
             "#3a3f4b": t["button_border"],
@@ -1024,8 +1950,7 @@ class MainWindow(QWidget):
             if widget.styleSheet() != themed_style:
                 widget.setStyleSheet(themed_style)
 
-        # Explicit application palette also themes native QMessageBox text,
-        # buttons and input controls (Windows may otherwise keep black text).
+
         app = QApplication.instance()
         if app is not None:
             palette = app.palette()
@@ -1044,15 +1969,14 @@ class MainWindow(QWidget):
 
         self.setStyleSheet(build_global_stylesheet(theme_name))
 
-        # Цвет названия лаунчера всегда берётся из активной темы.
+
         if hasattr(self, "app_logo"):
             self.app_logo.setStyleSheet(
                 f"font-family: 'Unbounded'; font-weight: 900; font-size: 22px; "
                 f"color: {t['title_color']}; padding: 10px 0;"
             )
 
-        # Явно задаём палитру списка аккаунтов и его viewport:
-        # Windows иногда оставляет viewport белым даже при стилях QListWidget.
+
         if hasattr(self, "accounts_page"):
             ap = self.accounts_page
             ap.accounts_list.setStyleSheet(f"""
@@ -1076,9 +2000,8 @@ class MainWindow(QWidget):
                 page.setAutoFillBackground(True)
         if hasattr(self, "home_page") and hasattr(self.home_page, "overlay"):
             self.home_page.overlay.set_overlay_color(t["overlay_bg"])
-            # The theme color replacement above maps #ffffff to the light
-            # theme's dark title color. Keep the home-page foreground text
-            # explicitly white for readability over the background image.
+
+
             for label in self.home_page.overlay.findChildren(QLabel):
                 if label.text() in (
                         "Главная",
@@ -1149,15 +2072,195 @@ class MainWindow(QWidget):
                     }}
                 """)
 
+    def _on_backgrounds(self):
+
+        background_builds = self.builds + find_installed_modded_versions()
+
+        unique = {}
+        for build in background_builds:
+            key = str(build.get("minecraft_version") or build.get("installed_version") or "").strip()
+            if key and key not in unique:
+                unique[key] = build
+        dialog = BackgroundsDialog(list(unique.values()), self)
+        if dialog.exec():
+            if not dialog.apply_assignments():
+                QMessageBox.warning(self, "Фоны", "Выберите изображение и отметьте хотя бы одну сборку.")
+                return
+            self.home_page.update_background(self.current_version)
+            QMessageBox.information(
+                self, "Фоны",
+                "Фон назначен выбранным сборкам. Общие группы записаны в backgrounds/backgrounds.py."
+            )
+
+    def _on_create_build(self):
+        dialog = BuildCreateDialog(self.versions, self)
+        if not dialog.exec():
+            return
+        profile = dialog.get_profile()
+        if not profile["name"]:
+            QMessageBox.warning(self, "Сборка", "Введите название сборки.")
+            return
+        if profile["loader_id"] != "vanilla" and not profile["loader_version"]:
+            QMessageBox.warning(self, "Сборка", "Для этой версии игры нет доступной версии загрузчика.")
+            return
+
+        build_id = str(uuid_mod.uuid4())
+        build_dir = MC_DIR / "keverlauncher_builds" / build_id
+        build_dir.mkdir(parents=True, exist_ok=True)
+        progress_dialog = QDialog(self)
+        progress_dialog.setWindowTitle("Создание сборки")
+        progress_dialog.setMinimumWidth(430)
+        progress_layout = QVBoxLayout(progress_dialog)
+        status_label = QLabel("Подготовка...")
+        status_label.setWordWrap(True)
+        progress_layout.addWidget(status_label)
+        progress_bar = QProgressBar()
+        progress_bar.setRange(0, 100)
+        progress_layout.addWidget(progress_bar)
+        progress_dialog.setModal(True)
+        progress_dialog.show()
+        QApplication.processEvents()
+
+        state = {"current": 0.0, "maximum": 0.0}
+        def set_status(value):
+            status_label.setText(str(value))
+            QApplication.processEvents()
+        def set_max(value):
+            try:
+                state["maximum"] = max(0.0, float(value))
+                state["current"] = 0.0
+            except (TypeError, ValueError):
+                state["maximum"] = 0.0
+            QApplication.processEvents()
+        def set_progress(value):
+            try:
+                state["current"] = max(0.0, float(value))
+                if state["maximum"]:
+                    progress_bar.setValue(max(0, min(100, round(state["current"] / state["maximum"] * 100))))
+            except (TypeError, ValueError):
+                pass
+            QApplication.processEvents()
+        callback = {"setStatus": set_status, "setProgress": set_progress, "setMax": set_max}
+
+        try:
+            if profile["loader_id"] == "vanilla":
+                minecraft_launcher_lib.install.install_minecraft_version(
+                    profile["minecraft_version"], str(build_dir), callback=callback
+                )
+                installed_id = profile["minecraft_version"]
+            else:
+                loader = minecraft_launcher_lib.mod_loader.get_mod_loader(profile["loader_id"])
+                set_status(f"Установка {profile['loader_name']}...")
+                installed_id = loader.install(
+                    profile["minecraft_version"], str(build_dir),
+                    loader_version=profile["loader_version"], callback=callback
+                )
+            version_json = build_dir / "versions" / installed_id / f"{installed_id}.json"
+            if not version_json.is_file():
+                raise RuntimeError(f"Файл установленной версии не найден: {version_json}")
+            profile.update({
+                "id": build_id,
+                "installed_version": installed_id,
+                "directory": str(build_dir),
+                "created_at": int(time.time()),
+            })
+            self.builds.append(profile)
+            save_builds(self.builds)
+            self.builds_page.builds = self.builds + find_installed_modded_versions()
+            self.builds_page.refresh_list()
+            self.home_page.set_builds(self.builds + find_installed_modded_versions())
+            progress_dialog.close()
+            QMessageBox.information(self, "Сборка создана", f"«{profile['name']}» готова к запуску.")
+        except Exception as exc:
+            progress_dialog.close()
+            traceback.print_exc()
+            QMessageBox.critical(
+                self, "Ошибка создания сборки",
+                f"Не удалось установить сборку.\n\n{exc}\n\n"
+                "Проверьте интернет и обновите minecraft-launcher-lib до версии 8.0+."
+            )
+
+    def _on_build_launch(self, build):
+        build_dir = Path(build.get("directory", ""))
+        if not build_dir.is_dir() or not build.get("installed_version"):
+            QMessageBox.warning(self, "Сборка", "Папка сборки не найдена. Создайте её заново.")
+            return
+        self._launch_build = build
+        self._on_play()
+
+    def _on_delete_build(self, build):
+        if build.get("external"):
+            QMessageBox.information(self, "Установленная сборка", "Эта сборка найдена в папке .minecraft/versions. Удалите её через файловый менеджер или официальный лаунчер, чтобы не удалить данные случайно.")
+            return
+        answer = QMessageBox.question(
+            self, "Удалить сборку",
+            f"Удалить профиль «{build.get('name', 'Без названия')}» и его файлы?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+            )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        import shutil
+        try:
+            root = (MC_DIR / "keverlauncher_builds").resolve()
+            target = Path(build.get("directory", "")).resolve()
+            if target != root and root in target.parents and target.exists():
+                shutil.rmtree(target)
+            self.builds = [item for item in self.builds if item.get("id") != build.get("id")]
+            self.builds_page.builds = self.builds + find_installed_modded_versions()
+            self.builds_page.refresh_list()
+            self.home_page.set_builds(self.builds + find_installed_modded_versions())
+            save_builds(self.builds)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка удаления", str(exc))
+
+    def _show_launch_progress(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Запуск Minecraft")
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+        label = QLabel("Подготовка запуска...")
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        bar = QProgressBar()
+        bar.setRange(0, 0)                                                          
+        bar.setFormat("Запуск... Ожидание ответа Java")
+        layout.addWidget(bar)
+        dialog.setModal(False)
+        dialog.show()
+        self._launch_progress_dialog = dialog
+        self._launch_progress_label = label
+        self._launch_progress_bar = bar
+        QApplication.processEvents()
+
+    def _set_launch_progress(self, message):
+        if self._launch_progress_dialog is not None:
+            self._launch_progress_label.setText(message)
+            QApplication.processEvents()
+
+    def _close_launch_progress(self):
+        dialog = self._launch_progress_dialog
+        self._launch_progress_dialog = None
+        self._launch_progress_label = None
+        self._launch_progress_bar = None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+
     def _on_play(self):
         """Install the selected version if needed, then start Minecraft."""
         try:
-            minecraft_directory = str(Path(
-                self.settings.get("mc_path") or MC_DIR
-            ).expanduser())
+            self._show_launch_progress()
+            selected_build = self._launch_build or self.home_page.selected_build()
+            minecraft_directory = str(
+                Path(selected_build["directory"]).expanduser()
+                if selected_build else Path(self.settings.get("mc_path") or MC_DIR).expanduser()
+            )
             Path(minecraft_directory).mkdir(parents=True, exist_ok=True)
 
-            version = self.current_version.strip()
+            version = str(
+                selected_build.get("installed_version") if selected_build else self.current_version
+            ).strip()
             if not version:
                 raise RuntimeError("Сначала выберите версию Minecraft.")
 
@@ -1165,8 +2268,7 @@ class MainWindow(QWidget):
             if not username:
                 raise RuntimeError("У выбранного аккаунта отсутствует никнейм.")
 
-            # The launcher library expects the account fields used by the game,
-            # not the complete object stored by this launcher.
+
             account_type = self.active_account.get("type", "offline")
             account_options = {
                 "username": username,
@@ -1178,120 +2280,107 @@ class MainWindow(QWidget):
                     "У Microsoft-аккаунта отсутствует токен. Войдите в аккаунт заново."
                 )
 
-            # is_version_valid() also returns True for versions available online,
-            # even when they are not installed locally. Always call the installer:
-            # minecraft-launcher-lib skips files that are already present.
-            if not minecraft_launcher_lib.utils.is_version_valid(version, minecraft_directory):
-                raise RuntimeError(
-                    f"Версия Minecraft {version} не найдена в списке доступных версий."
-                )
+            if selected_build:
+                installed_version_dir = Path(minecraft_directory) / "versions" / version
+                version_json = installed_version_dir / f"{version}.json"
+                if not version_json.is_file():
+                    raise RuntimeError(f"Файлы сборки не найдены: {version_json}")
+            else:
 
-            progress_dialog = QDialog(self)
-            progress_dialog.setWindowTitle("Установка Minecraft")
-            progress_dialog.setMinimumWidth(440)
-            dlg_layout = QVBoxLayout(progress_dialog)
 
-            info_label = QLabel(f"Установка Minecraft {version}...")
-            info_label.setWordWrap(True)
-            dlg_layout.addWidget(info_label)
+                if not minecraft_launcher_lib.utils.is_version_valid(version, minecraft_directory):
+                    raise RuntimeError(
+                        f"Версия Minecraft {version} не найдена в списке доступных версий."
+                    )
 
-            progress_label = QLabel("Подготовка...")
-            progress_label.setWordWrap(True)
-            dlg_layout.addWidget(progress_label)
+                progress_dialog = QDialog(self)
+                progress_dialog.setWindowTitle("Установка Minecraft")
+                progress_dialog.setMinimumWidth(440)
+                dlg_layout = QVBoxLayout(progress_dialog)
 
-            progress_bar = QProgressBar()
-            progress_bar.setRange(0, 100)
-            progress_bar.setValue(0)
-            progress_bar.setFormat("%p%")
-            dlg_layout.addWidget(progress_bar)
+                info_label = QLabel(f"Установка Minecraft {version}...")
+                info_label.setWordWrap(True)
+                dlg_layout.addWidget(info_label)
 
-            # minecraft_launcher_lib передаёт в setProgress текущее значение,
-            # а в setMax — максимальное. Это не готовый процент.
-            progress_state = {"current": 0.0, "maximum": 0.0}
+                progress_label = QLabel("Подготовка...")
+                progress_label.setWordWrap(True)
+                dlg_layout.addWidget(progress_label)
 
-            progress_dialog.setModal(True)
-            progress_dialog.show()
-            QApplication.processEvents()
+                progress_bar = QProgressBar()
+                progress_bar.setRange(0, 100)
+                progress_bar.setValue(0)
+                progress_bar.setFormat("%p%")
+                dlg_layout.addWidget(progress_bar)
 
-            def set_status(status):
-                progress_label.setText(str(status))
+
+                progress_state = {"current": 0.0, "maximum": 0.0}
+
+                progress_dialog.setModal(True)
+                progress_dialog.show()
                 QApplication.processEvents()
 
-            def update_progress():
-                maximum = progress_state["maximum"]
-                current = progress_state["current"]
+                def set_status(status):
+                    progress_label.setText(str(status))
+                    QApplication.processEvents()
 
-                if maximum > 0:
-                    percent = round((current / maximum) * 100)
-                    percent = max(0, min(100, percent))
-                    progress_bar.setValue(percent)
-                    progress_label.setText(f"Загрузка: {percent}%")
-                else:
-                    progress_bar.setValue(0)
-                    progress_label.setText("Подготовка загрузки...")
+                def update_progress():
+                    maximum = progress_state["maximum"]
+                    current = progress_state["current"]
 
-                QApplication.processEvents()
+                    if maximum > 0:
+                        percent = round((current / maximum) * 100)
+                        percent = max(0, min(100, percent))
+                        progress_bar.setValue(percent)
+                        progress_label.setText(f"Загрузка: {percent}%")
+                    else:
+                        progress_bar.setValue(0)
+                        progress_label.setText("Подготовка загрузки...")
 
-            def set_progress(value):
+                    QApplication.processEvents()
+
+                def set_progress(value):
+                    try:
+                        progress_state["current"] = max(0.0, float(value))
+                    except (TypeError, ValueError):
+                        return
+                    update_progress()
+
+                def set_max(value):
+                    try:
+                        progress_state["maximum"] = max(0.0, float(value))
+                    except (TypeError, ValueError):
+                        progress_state["maximum"] = 0.0
+                    progress_state["current"] = 0.0
+                    update_progress()
+
+                callback = {
+                    "setStatus": set_status,
+                    "setProgress": set_progress,
+                    "setMax": set_max,
+                }
                 try:
-                    progress_state["current"] = max(0.0, float(value))
-                except (TypeError, ValueError):
-                    return
-                update_progress()
+                    minecraft_launcher_lib.install.install_minecraft_version(
+                        version, minecraft_directory, callback=callback
+                    )
+                finally:
+                    progress_dialog.close()
 
-            def set_max(value):
-                try:
-                    progress_state["maximum"] = max(0.0, float(value))
-                except (TypeError, ValueError):
-                    progress_state["maximum"] = 0.0
-                progress_state["current"] = 0.0
-                update_progress()
 
-            callback = {
-                "setStatus": set_status,
-                "setProgress": set_progress,
-                "setMax": set_max,
-            }
-            try:
-                minecraft_launcher_lib.install.install_minecraft_version(
-                    version, minecraft_directory, callback=callback
-                )
-            finally:
-                progress_dialog.close()
+                installed_version_dir = Path(minecraft_directory) / "versions" / version
+                version_json = installed_version_dir / f"{version}.json"
+                if not version_json.is_file():
+                    raise RuntimeError(
+                        f"Установка Minecraft {version} не завершилась: "
+                        f"не найден файл {version_json}. Проверьте интернет и путь к папке игры."
+                    )
 
-            # Ensure installation produced the local version directory before
-            # asking the library to build the launch command.
-            installed_version_dir = Path(minecraft_directory) / "versions" / version
-            version_json = installed_version_dir / f"{version}.json"
-            if not version_json.is_file():
-                raise RuntimeError(
-                    f"Установка Minecraft {version} не завершилась: "
-                    f"не найден файл {version_json}. Проверьте интернет и путь к папке игры."
-                )
 
-            # Prefer the user-selected Java executable. Otherwise detect one
-            # and finally fall back to Java available on PATH.
-            java_path = ""
-            if not self.settings.get("auto_java", True):
-                java_path = str(self.settings.get("java_path", "")).strip()
-
-            if not java_path:
-                try:
-                    java_versions = minecraft_launcher_lib.java_utils.find_system_java_versions()
-                    if java_versions:
-                        java_path = str(java_versions[0].get("path") or "")
-                except Exception as java_error:
-                    print(f"[Java] Automatic detection failed: {java_error}")
-
-            if not java_path:
-                import shutil
-                java_path = shutil.which("java") or ""
-
-            if not java_path:
-                raise RuntimeError(
-                    "Java не найдена. Установите подходящую Java или укажите путь "
-                    "к java.exe/javaw.exe в настройках лаунчера."
-                )
+            base_version = get_build_base_version(selected_build) if selected_build else version
+            if not base_version:
+                base_version = version
+            manual_java = "" if self.settings.get("auto_java", True) else str(self.settings.get("java_path", "")).strip()
+            java_path, java_major, required_java = select_java_for_minecraft(base_version, manual_java)
+            print(f"[Java] Selected Java {java_major} for Minecraft {base_version} (required {required_java}): {java_path}")
 
             ram = normalize_ram_gb(self.settings.get("ram", 4))
             options = {
@@ -1301,20 +2390,45 @@ class MainWindow(QWidget):
                 "launcherName": "KeverLauncher",
                 "launcherVersion": LAUNCHER_VERSION,
             }
-            # A manually selected Java path must override the runtime declared
-            # by the Minecraft version. In automatic mode, let the library
-            # prefer the version-specific bundled runtime.
-            if not self.settings.get("auto_java", True) and self.settings.get("java_path"):
-                options["executablePath"] = java_path
 
-            command = minecraft_launcher_lib.command.get_minecraft_command(
-                version, minecraft_directory, options
-            )
+
+            options["executablePath"] = java_path
+
+            self._set_launch_progress("Проверка аргументов Minecraft и загрузчика...")
+
+
+            command_module = minecraft_launcher_lib.command
+            original_get_arguments = command_module.get_arguments
+
+            def safe_get_arguments(arguments, *args, **kwargs):
+                if isinstance(arguments, list):
+
+
+                    arguments = [
+                        ({**entry, "value": []} if isinstance(entry, dict) and "value" not in entry else entry)
+                        for entry in arguments
+                    ]
+                return original_get_arguments(arguments, *args, **kwargs)
+
+            command_module.get_arguments = safe_get_arguments
+            try:
+                command = command_module.get_minecraft_command(
+                    version, minecraft_directory, options
+                )
+            finally:
+                command_module.get_arguments = original_get_arguments
             if not command:
                 raise RuntimeError("Не удалось сформировать команду запуска Minecraft.")
 
-            # minecraft-launcher-lib already includes jvmArguments in the
-            # command; do not append another heap setting here.
+
+            command = list(command)
+            command[0] = java_path
+
+
+            command = ensure_modloader_classpath(
+                command, minecraft_directory, version
+            )
+
 
             print(f"[Play] Directory: {minecraft_directory}")
             print(f"[Play] Version: {version}")
@@ -1328,8 +2442,14 @@ class MainWindow(QWidget):
 
             log_path = Path(minecraft_directory) / "keverlauncher.log"
             with log_path.open("a", encoding="utf-8") as log_file:
-                log_file.write(f"\\n\\n--- KeverLauncher: {version} ---\\n")
+                log_file.write(f"\n\n--- KeverLauncher: {version} ---\n")
+                log_file.write(f"Java: {java_path}\n")
+                log_file.write(f"Java major: {java_major} (required {required_java})\n")
+                log_file.write(f"Minecraft base version: {base_version}\n")
+                log_file.write(f"Working directory: {minecraft_directory}\n")
+                log_file.write("Command: " + subprocess.list2cmdline([str(x) for x in command]) + "\n")
                 log_file.flush()
+                self._set_launch_progress("Запуск Java. Minecraft загружает библиотеки и моды...")
                 process = subprocess.Popen(
                     command,
                     cwd=minecraft_directory,
@@ -1338,14 +2458,19 @@ class MainWindow(QWidget):
                     creationflags=creation_flags,
                 )
             self._minecraft_process = process
+            self._minecraft_log_path = log_path
+            self._set_launch_progress(f"Процесс Java запущен (PID {process.pid}). Ожидание инициализации Minecraft...")
+            QTimer.singleShot(10000, self._close_launch_progress)
+            self._launch_monitor.start()
+            if selected_build:
+                self._launch_build = None
             self.settings["last_version"] = version
             save_settings(self.settings)
-            QMessageBox.information(
-                self, "Запуск",
-                f"Minecraft {version} запускается. PID: {process.pid}"
-            )
+            print(f"[Play] Java process started for Minecraft {version}; PID={process.pid}; log={log_path}")
 
         except Exception as e:
+            self._close_launch_progress()
+            self._launch_build = None
             print(f"[Play] ERROR: {e}")
             traceback.print_exc()
             QMessageBox.critical(
@@ -1353,6 +2478,39 @@ class MainWindow(QWidget):
                 f"Не удалось запустить Minecraft.\n\n{e}\n\n"
                 "Проверьте Java, версию игры и путь к папке Minecraft."
             )
+
+    def _check_minecraft_process(self):
+        """Detect a game process that exits immediately and show its log tail."""
+        process = self._minecraft_process
+        if process is None:
+            self._launch_monitor.stop()
+            return
+        return_code = process.poll()
+        if return_code is None:
+            return
+
+        self._launch_monitor.stop()
+        self._minecraft_process = None
+        self._close_launch_progress()
+        if return_code == 0:
+            print("[Play] Minecraft process closed normally.")
+            return
+
+        log_path = self._minecraft_log_path
+        log_tail = "Лог запуска не найден."
+        if log_path and Path(log_path).is_file():
+            try:
+                lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+                log_tail = "\n".join(lines[-35:]) or "Лог пуст."
+            except OSError as exc:
+                log_tail = f"Не удалось прочитать лог: {exc}"
+
+        message = (
+            f"Minecraft завершился с кодом {return_code}.\n\n"
+            f"Последние строки лога ({log_path}):\n\n{log_tail}"
+        )
+        print("[Play] Minecraft exited with code", return_code)
+        QMessageBox.critical(self, "Minecraft завершился с ошибкой", message)
 
     def _on_version_changed(self, version):
         self.current_version = version
@@ -1464,7 +2622,7 @@ class MainWindow(QWidget):
 
 
 def get_versions():
-    fallback = ["26.4.1", "26.4", "26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.9", "1.21.8", "1.21.7", "1.21.6", "1.21.5", "1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.19.4"]
+    fallback = ["26.4.1", "26.4", "26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.9", "1.21.8", "1.21.7", "1.21.6", "1.21.5", "1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.19.4", "1.18.2", "1.17.1", "1.16.5", "1.15.2", "1.14.4", "1.13.2"]
     try:
         versions_data = minecraft_launcher_lib.utils.get_available_versions()
         release_versions = [v['id'] for v in versions_data if v.get('type') == 'release'][:10]
@@ -1475,7 +2633,7 @@ def get_versions():
 
 def main():
     app = QApplication(sys.argv)
-    # Устанавливаем иконку на уровне приложения (в т.ч. для панели задач Windows).
+
     app_icon = get_app_icon()
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
@@ -1505,4 +2663,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
