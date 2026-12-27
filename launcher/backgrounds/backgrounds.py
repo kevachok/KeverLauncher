@@ -1,0 +1,23 @@
+# KeverLauncher background groups. Variable name matches the PNG filename.
+
+aqua = ['1.13.2']
+village = ['1.14.4']
+bee = ['1.15.2']
+nether = ['1.16.5']
+caves_i = ['1.17.1']
+caves_ii = ['1.18.2']
+wild_upd = ['1.19.4']
+trails_tales = ['1.20.1', '1.20.2']
+bats_pots = ['1.20.4']
+armored_paws = ['1.20.6']
+tricky_trials = ['1.21', '1.21.1', '1.21.2', '1.21.3']
+garden_awake = ['1.21.4']
+spring_life = ['1.21.5']
+chase_sky = ['1.21.6', '1.21.6', '1.21.8']
+copper_age = ['1.21.9', '1.21.10']
+mayhem = ['1.21.11']
+tiny = ['26.1', '26.1.1', '26.1.2']
+chaos_cube = ['26.2']
+bound = ['26.3']
+freeze = ['26.4', '26.4.1']
+
